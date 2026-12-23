@@ -5,7 +5,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYOPENGL_PLATFORM=egl \
     CUDA_HOME=/usr/local/cuda \
-    TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0" \
+    TORCH_CUDA_ARCH_LIST="8.6;8.9" \
+    MAX_JOBS=4 \
     CUDA_NVCC_FLAGS="-allow-unsupported-compiler"
 
 ENV PATH="${CUDA_HOME}/bin:${PATH}" \
