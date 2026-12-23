@@ -44,10 +44,10 @@ RUN pip install --no-cache-dir uv && \
       torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
       --index-url https://download.pytorch.org/whl/cu124
 
-# Clone Hunyuan3D-2.1, remove slow China PyPI mirrors, use bpy==4.5.9 (cp311 wheel on PyPI), skip deepspeed
+# Clone Hunyuan3D-2.1, remove slow China PyPI mirrors, align numpy==1.26.4 with bpy==4.5.9, skip deepspeed
 RUN git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git /app/Hunyuan3D-2.1 && \
-    sed -i '/mirrors\./d; s/^bpy==4\.0$/bpy==4.5.9/; /^deepspeed$/d' /app/Hunyuan3D-2.1/requirements.txt && \
-    uv pip install --python /opt/conda/envs/hy3d/bin/python setuptools wheel cython "numpy==1.24.4" && \
+    sed -i '/mirrors\./d; s/^bpy==4\.0$/bpy==4.5.9/; s/^numpy==1\.24\.4$/numpy==1.26.4/; /^deepspeed$/d' /app/Hunyuan3D-2.1/requirements.txt && \
+    uv pip install --python /opt/conda/envs/hy3d/bin/python setuptools wheel cython "numpy==1.26.4" && \
     pip install --no-cache-dir --no-build-isolation basicsr==1.4.2 && \
     uv pip install --python /opt/conda/envs/hy3d/bin/python -r /app/Hunyuan3D-2.1/requirements.txt
 
