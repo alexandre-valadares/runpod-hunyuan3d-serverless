@@ -44,7 +44,10 @@ RUN pip install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cu124
 
 # Clone Hunyuan3D-2.1 and install dependencies
+# Note: basicsr==1.4.2 must use --no-build-isolation or pip hangs 40+ min building torch/numpy in an isolated venv
 RUN git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git /app/Hunyuan3D-2.1 && \
+    pip install --no-cache-dir setuptools wheel cython "numpy<2" && \
+    pip install --no-cache-dir --no-build-isolation basicsr==1.4.2 && \
     pip install --no-cache-dir -r /app/Hunyuan3D-2.1/requirements.txt
 
 # Compile custom CUDA rasterizer and DifferentiableRenderer
