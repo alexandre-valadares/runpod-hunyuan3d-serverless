@@ -66,8 +66,9 @@ RUN mkdir -p /app/Hunyuan3D-2.1/hy3dpaint/ckpt && \
     sed -i 's/custom_pipeline = config\.custom_pipeline/custom_pipeline = os.path.join(os.path.dirname(__file__),"..","hunyuanpaintpbr")/' utils/multiview_utils.py
 
 # Serverless runtime + Flux.1-schnell (Text->Image) + B2/S3 upload + mesh utilities
+# Note: setuptools<81 required because pytorch_lightning==1.9.5 imports pkg_resources
 RUN pip install --no-cache-dir \
-    runpod boto3 requests sentencepiece protobuf accelerate trimesh fast-simplification
+    "setuptools<81" runpod boto3 requests sentencepiece protobuf accelerate trimesh fast-simplification
 
 COPY handler.py /app/Hunyuan3D-2.1/handler.py
 
