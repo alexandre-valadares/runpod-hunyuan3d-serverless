@@ -29,7 +29,7 @@ ENV PATH="/opt/conda/bin:${PATH}"
 
 RUN conda tos accept --channel https://repo.anaconda.com/pkgs/main && \
     conda tos accept --channel https://repo.anaconda.com/pkgs/r && \
-    conda create -n hy3d python=3.10 -y && \
+    conda create -n hy3d python=3.11 -y && \
     conda install -n hy3d -c conda-forge libstdcxx-ng -y && \
     conda clean -afy
 
@@ -38,17 +38,18 @@ ENV PATH="/opt/conda/envs/hy3d/bin:${PATH}" \
 
 WORKDIR /app
 
-# PyTorch 2.5.1 + CUDA 12.4 (official Hunyuan3D-2.1 version)
-RUN pip install --no-cache-dir \
-    torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
-    --index-url https://download.pytorch.org/whl/cu124
+# Fast parallel installer (uv) + PyTorch 2.5.1 + CUDA 12.4
+RUN pip install --no-cache-dir uv && \
+    uv pip install --python /opt/conda/envs/hy3d/bin/python \
+      torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
+      --index-url https://download.pytorch.org/whl/cu124
 
-# Clone Hunyuan3D-2.1 and install dependencies
-# Note: basicsr==1.4.2 must use --no-build-isolation or pip hangs 40+ min building torch/numpy in an isolated venv
+# Clone Hunyuan3D-2.1, remove slow China PyPI mirrors, use bpy==4.5.9 (cp311 wheel on PyPI), skip deepspeed
 RUN git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git /app/Hunyuan3D-2.1 && \
-    pip install --no-cache-dir setuptools wheel cython "numpy<2" && \
+    sed -i '/mirrors\./d; s/^bpy==4\.0$/bpy==4.5.9/; /^deepspeed$/d' /app/Hunyuan3D-2.1/requirements.txt && \
+    uv pip install --python /opt/conda/envs/hy3d/bin/python setuptools wheel cython "numpy==1.24.4" && \
     pip install --no-cache-dir --no-build-isolation basicsr==1.4.2 && \
-    pip install --no-cache-dir -r /app/Hunyuan3D-2.1/requirements.txt
+    uv pip install --python /opt/conda/envs/hy3d/bin/python -r /app/Hunyuan3D-2.1/requirements.txt
 
 # Compile custom CUDA rasterizer and DifferentiableRenderer
 RUN cd /app/Hunyuan3D-2.1/hy3dpaint/custom_rasterizer && \
