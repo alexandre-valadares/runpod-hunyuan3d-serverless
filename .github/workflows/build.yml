@@ -39,3 +39,5 @@ jobs:
           provenance: false
           sbom: false
           tags: ghcr.io/${{ github.repository_owner }}/runpod-hunyuan3d-serverless:latest
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/runpod-hunyuan3d-serverless:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/runpod-hunyuan3d-serverless:buildcache,mode=min

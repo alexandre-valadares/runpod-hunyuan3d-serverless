@@ -1,19 +1,10 @@
 """
-RunPod Serverless handler: Text -> Image (FLUX.1-schnell) -> 3D PBR GLB (Hunyuan3D-2.1).
+RunPod Serverless handler: Text -> Image (Shuttle-3 / FLUX) -> 3D PBR GLB (Hunyuan3D-2.1).
 
-Accepts either:
-  - `prompt`: text description (generates a clean studio white-background reference image, then 3D GLB)
-  - `image_url` or `image_base64`: direct Image-to-3D
-
-Optional fields:
-  - `paint` (bool, default True): run Hunyuan3D-2.1 PBR texture synthesis
-  - `max_num_view` (int, default 6): 6..9 views for PBR painting
-  - `texture_resolution` (int, default 512): 512 or 768
-  - `target_faces` (int, optional): decimate mesh to target triangle count (e.g. 15000) before painting
-  - `seed` (int, optional): RNG seed for reproducibility
-  - `remove_bg` (bool, default True): remove background before shape generation
-  - `name` (str, optional): asset slug for output filename / B2 key
-  - `return_image` (bool, default False): include base64 PNG of the reference image in response
+Memory-safe stage-by-stage execution:
+Each pipeline (T2I -> RemBG -> Hunyuan3D Shape -> Hunyuan3D PBR Paint) is explicitly unloaded
+from GPU VRAM and host System RAM before loading the next stage, keeping peak RAM well below
+RunPod's 46 GiB container limit and working cleanly on both A40 (48 GB) and RTX 4090 (24 GB).
 """
 import base64
 import gc
@@ -26,7 +17,7 @@ import time
 import uuid
 from pathlib import Path
 
-# Point HuggingFace cache to RunPod Network Volume if mounted (avoids re-downloading on cold starts)
+# Point HuggingFace cache to RunPod Network Volume if mounted
 if os.path.isdir("/runpod-volume"):
     CACHE_ROOT = "/runpod-volume/hf_cache"
 else:
@@ -57,79 +48,66 @@ from hy3dshape.rembg import BackgroundRemover
 from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 from textureGenPipeline import Hunyuan3DPaintPipeline, Hunyuan3DPaintConfig
 
-# Global lazy-loaded pipelines (kept warm across jobs on the same worker)
-_rembg = None
-_flux_pipe = None
-_shape_pipe = None
-_paint_pipe = None
-_paint_cfg_key = None
 
-
-def get_rembg():
-    global _rembg
-    if _rembg is None:
-        print("[load] Loading BackgroundRemover...", flush=True)
-        _rembg = BackgroundRemover()
-    return _rembg
-
-
-def get_flux():
-    global _flux_pipe
-    if _flux_pipe is None:
-        from diffusers import FluxPipeline
-        model_id = os.environ.get("T2I_MODEL", "black-forest-labs/FLUX.1-schnell")
-        print(f"[load] Loading T2I model: {model_id}...", flush=True)
-        _flux_pipe = FluxPipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
-        _flux_pipe.enable_model_cpu_offload()
-    return _flux_pipe
-
-
-def get_shape_pipe():
-    global _shape_pipe
-    if _shape_pipe is None:
-        print("[load] Loading Hunyuan3D-2.1 Shape pipeline...", flush=True)
-        _shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
-    return _shape_pipe
-
-
-def get_paint_pipe(max_num_view: int = 6, resolution: int = 512):
-    global _paint_pipe, _paint_cfg_key
-    key = (max_num_view, resolution)
-    if _paint_pipe is None or _paint_cfg_key != key:
-        print(f"[load] Loading Hunyuan3D-2.1 PBR Paint pipeline (views={max_num_view}, res={resolution})...", flush=True)
-        conf = Hunyuan3DPaintConfig(max_num_view, resolution)
-        conf.realesrgan_ckpt_path = os.path.join(APP_DIR, "hy3dpaint/ckpt/RealESRGAN_x4plus.pth")
-        conf.multiview_cfg_path = os.path.join(APP_DIR, "hy3dpaint/cfgs/hunyuan-paint-pbr.yaml")
-        conf.custom_pipeline = os.path.join(APP_DIR, "hy3dpaint/hunyuanpaintpbr")
-        _paint_pipe = Hunyuan3DPaintPipeline(conf)
-        _paint_cfg_key = key
-    return _paint_pipe
-
-
-def free_vram():
+def free_memory(*objs):
+    for obj in objs:
+        try:
+            if hasattr(obj, "to"):
+                obj.to("cpu")
+        except Exception:
+            pass
+    del objs
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
 
 def generate_reference_image(prompt: str, seed: int | None = None) -> Image.Image:
+    from diffusers import AutoPipelineForText2Image
+
+    model_id = os.environ.get("T2I_MODEL", "shuttleai/shuttle-3-diffusion")
     studio_prompt = (
         f"3D game asset studio render of {prompt}, single isolated object centered, "
         "full body visible, clean solid white background, soft neutral studio lighting, "
         "three-quarter front view, sharp details, no shadows on background, no text"
     )
-    pipe = get_flux()
+    print(f"[t2i] Loading {model_id}...", flush=True)
+    pipe = AutoPipelineForText2Image.from_pretrained(
+        model_id,
+        torch_dtype=torch.bfloat16,
+        low_cpu_mem_usage=True,
+    )
+    # Place directly on GPU if VRAM >= 36 GB (A40 48GB), else sequential offload
+    vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if torch.cuda.is_available()
+        else 0
+    )
+    if vram_gb >= 36:
+        pipe.to("cuda")
+    else:
+        pipe.enable_sequential_cpu_offload()
+
     gen = torch.Generator("cpu").manual_seed(seed) if seed is not None else None
-    img = pipe(
-        prompt=studio_prompt,
-        guidance_scale=0.0,
-        num_inference_steps=4,
-        max_sequence_length=256,
-        height=1024,
-        width=1024,
-        generator=gen,
-    ).images[0]
-    free_vram()
+    kwargs = {
+        "prompt": studio_prompt,
+        "guidance_scale": 0.0,
+        "num_inference_steps": 4,
+        "height": 1024,
+        "width": 1024,
+        "generator": gen,
+    }
+    if "flux" in model_id.lower() or "shuttle" in model_id.lower():
+        kwargs["max_sequence_length"] = 256
+
+    print("[t2i] Generating reference image...", flush=True)
+    img = pipe(**kwargs).images[0]
+
+    # Completely release T2I model from GPU and host System RAM before loading Hunyuan3D
+    del pipe
+    free_memory()
+    print("[t2i] Done and unloaded.", flush=True)
     return img
 
 
@@ -210,7 +188,7 @@ def handler(job: dict) -> dict:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
 
-        # 1) Input image (direct or Text->Image via FLUX.1-schnell)
+        # 1) Input image (direct or Text->Image)
         t_img0 = time.time()
         img, source_mode = load_input_image(job_input)
         ref_png_path = str(tmp / "reference.png")
@@ -219,7 +197,11 @@ def handler(job: dict) -> dict:
 
         # 2) Background removal
         if remove_bg:
-            img_rgba = get_rembg()(img.convert("RGB"))
+            print("[rembg] Removing background...", flush=True)
+            rembg = BackgroundRemover()
+            img_rgba = rembg(img.convert("RGB"))
+            del rembg
+            free_memory()
         else:
             img_rgba = img.convert("RGBA")
         clean_png_path = str(tmp / "input_rgba.png")
@@ -227,8 +209,13 @@ def handler(job: dict) -> dict:
 
         # 3) Shape generation (Hunyuan3D-2.1)
         t_shape0 = time.time()
-        shape_pipe = get_shape_pipe()
+        print("[shape] Loading Hunyuan3D-2.1 Shape...", flush=True)
+        shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
+        print("[shape] Generating 3D mesh...", flush=True)
         mesh = shape_pipe(image=img_rgba)[0]
+        del shape_pipe
+        free_memory()
+
         if target_faces:
             try:
                 mesh = mesh.simplify_quadric_decimation(face_count=int(target_faces))
@@ -237,23 +224,33 @@ def handler(job: dict) -> dict:
 
         shape_glb = str(tmp / "shape.glb")
         mesh.export(shape_glb)
+        del mesh
+        free_memory()
         t_shape = round(time.time() - t_shape0, 2)
-        free_vram()
+        print(f"[shape] Done in {t_shape}s and unloaded.", flush=True)
 
         # 4) PBR Texture painting (Hunyuan3D-2.1)
         t_paint = 0.0
         final_glb = shape_glb
         if paint:
             t_paint0 = time.time()
-            paint_pipe = get_paint_pipe(max_num_view=max_num_view, resolution=texture_resolution)
+            print(f"[paint] Loading Hunyuan3D-2.1 PBR Paint (views={max_num_view}, res={texture_resolution})...", flush=True)
+            conf = Hunyuan3DPaintConfig(max_num_view, texture_resolution)
+            conf.realesrgan_ckpt_path = os.path.join(APP_DIR, "hy3dpaint/ckpt/RealESRGAN_x4plus.pth")
+            conf.multiview_cfg_path = os.path.join(APP_DIR, "hy3dpaint/cfgs/hunyuan-paint-pbr.yaml")
+            conf.custom_pipeline = os.path.join(APP_DIR, "hy3dpaint/hunyuanpaintpbr")
+            paint_pipe = Hunyuan3DPaintPipeline(conf)
             textured_glb = str(tmp / f"{slug}.glb")
+            print("[paint] Synthesizing PBR textures...", flush=True)
             final_glb = paint_pipe(
                 mesh_path=shape_glb,
                 image_path=clean_png_path,
                 output_mesh_path=textured_glb,
             )
+            del paint_pipe
+            free_memory()
             t_paint = round(time.time() - t_paint0, 2)
-            free_vram()
+            print(f"[paint] Done in {t_paint}s and unloaded.", flush=True)
 
         glb_bytes = Path(final_glb).read_bytes()
         stats_mesh = trimesh.load(final_glb, force="mesh")
@@ -276,7 +273,6 @@ def handler(job: dict) -> dict:
         if b2_info:
             result.update(b2_info)
         else:
-            # Return inline base64 (keep under RunPod's ~10-20 MB response limit)
             result["glb_base64"] = base64.b64encode(glb_bytes).decode("ascii")
 
         if return_image:
